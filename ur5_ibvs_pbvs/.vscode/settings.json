@@ -1,0 +1,6 @@
+{
+    "python.analysis.extraPaths": [
+        "C:\\Users\\39410\\.kendryte\\k230_canmv_stubs\\5cad26cc19eecd7105568683da578f1c6e74a0de"
+    ],
+    "python.analysis.stubPath": "C:\\Users\\39410\\.kendryte\\k230_canmv_pylance\\770c04410069be33\\typings"
+}

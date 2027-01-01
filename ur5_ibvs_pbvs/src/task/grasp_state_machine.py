@@ -1,23 +1,21 @@
 import numpy as np
 
-from src.utils.transforms import build_desired_tag_camera_transform
+# (当前阶段, 事件) -> 下一阶段。先查当前阶段，再查 "*"，未定义的事件不改变阶段。
+TRANSITIONS = {
+    ("track", "TRACK_SETTLED"): "approach",     # 跟踪误差连续达标，开始接近
+    ("approach", "GRASP_READY"): "attach",      # 接近误差连续达标，闭合夹爪
+    ("attach", "ATTACH_DONE"): "lift",          # 下一次有效视觉更新，开始抬升
+    ("approach", "BLIND_ATTACH"): "lift",       # 仿真特例，近距离连续丢标后直接绑定
+    ("lift", "LIFT_DONE"): "place",             # 抬升到位，开始搬运
+    ("place", "PLACE_DONE"): "release",         # 到达放置点，开始松爪
+    ("release", "RELEASE_DONE"): "home",        # 松爪等待结束，解除绑定并归位
+    ("home", "HOME_DONE"): "done",              # 关节回到初始位置
+    ("*", "RESET"): "track",                    # 任意阶段均可复位
+}
 
 
 class GraspStateMachine:
-    """
-    一个最小可用的“吸附抓取”阶段状态机。
-
-    当前阶段：
-    - track:    预抓取阶段，保持较远 standoff
-    - approach: 接近阶段，减小 standoff
-    - attach:   满足吸附条件，判定吸附成功
-    - lift:     吸附后抬升
-    - place:    把目标移动到机械臂旁边的放置点
-    - home:     机械臂回到初始位姿
-    - done:     全流程结束
-
-    这一版不控制夹爪，只负责阶段切换与目标距离管理。
-    """
+    """管理抓取阶段和目标位姿。运动控制和夹爪指令由各仿真入口执行。"""
 
     def __init__(
         self,
@@ -63,52 +61,51 @@ class GraspStateMachine:
         )
         self.place_position_tol = float(place_position_tol)
 
-        self.phase = "track"
+        self.phase = None
+        self.reset()
+
+    def _dispatch(self, event):
+        """统一处理阶段切换。返回 False 时保留原有阶段和运行数据。"""
+        key = (self.phase, event)
+        if key not in TRANSITIONS:
+            key = ("*", event)
+        if key not in TRANSITIONS:
+            return False
+
+        self.phase = TRANSITIONS[key]
         self.settled_count = 0
-        self.attached = False
-        self.lift_start_pos_world = None
-        self.lift_target_pos_world = None
-        self.transport_rotation_world = None
-        self.place_start_pos_world = None
-        self.place_target_pos_world = None
-        self.place_stage = 0
+        # release 期间等待夹爪打开，进入 home 时才解除仿真绑定。
+        self.attached = self.phase in ("attach", "lift", "place", "release")
+        if self.phase == "track":
+            self.lift_start_pos_world = None
+            self.lift_target_pos_world = None
+            self.transport_rotation_world = None
+            self.place_start_pos_world = None
+            self.place_target_pos_world = None
+            self.place_stage = 0
+        return True
 
     def reset(self):
-        self.phase = "track"
-        self.settled_count = 0
-        self.attached = False
-        self.lift_start_pos_world = None
-        self.lift_target_pos_world = None
-        self.transport_rotation_world = None
-        self.place_start_pos_world = None
-        self.place_target_pos_world = None
-        self.place_stage = 0
+        self._dispatch("RESET")
 
     def get_desired_standoff(self):
-        if self.phase == "track":
-            return self.track_standoff
         if self.phase == "approach":
             return self.approach_standoff
-        if self.phase == "attach":
+        if self.phase in ("attach", "lift", "place"):
             return 0.005
-        if self.phase == "lift":
-            return 0.005
-        if self.phase == "place":
-            return 0.005
-        if self.phase == "home":
-            return self.track_standoff
         return self.track_standoff
 
     def get_desired_tag_camera_transform(self):
+        from src.utils.transforms import build_desired_tag_camera_transform
+
         return build_desired_tag_camera_transform(self.get_desired_standoff())
 
     def update(self, position_error_norm, rotation_error_norm, target_motion_speed=0.0, motion_threshold=1e-3):
-        """
-        根据当前误差和目标是否还在明显运动，更新阶段。
-        """
+        """根据视觉误差产生事件，每次有效观测最多推进一个阶段。"""
         moving_target = target_motion_speed > motion_threshold
 
         if self.phase == "track":
+            event = "TRACK_SETTLED"
             pos_tol = self.dynamic_track_position_tol if moving_target else self.track_position_tol
             rot_tol = self.dynamic_track_rotation_tol_rad if moving_target else self.track_rotation_tol_rad
             settle_required = (
@@ -117,21 +114,8 @@ class GraspStateMachine:
                 else self.settle_frames_required
             )
 
-            close_enough = (
-                position_error_norm < pos_tol
-                and rotation_error_norm < rot_tol
-            )
-
-            if close_enough:
-                self.settled_count += 1
-            else:
-                self.settled_count = 0
-
-            if self.settled_count >= settle_required:
-                self.phase = "approach"
-                self.settled_count = 0
-
         elif self.phase == "approach":
+            event = "GRASP_READY"
             pos_tol = self.dynamic_attach_position_tol if moving_target else self.attach_position_tol
             rot_tol = self.dynamic_attach_rotation_tol_rad if moving_target else self.attach_rotation_tol_rad
             settle_required = (
@@ -140,48 +124,30 @@ class GraspStateMachine:
                 else self.attach_settle_frames_required
             )
 
-            close_enough = (
-                position_error_norm < pos_tol
-                and rotation_error_norm < rot_tol
-            )
-
-            if close_enough:
-                self.settled_count += 1
-            else:
-                self.settled_count = 0
-
-            if self.settled_count >= settle_required:
-                self.phase = "attach"
-                self.attached = True
-                self.settled_count = 0
-
         elif self.phase == "attach":
-            self.phase = "lift"
+            self._dispatch("ATTACH_DONE")
+            return self.phase
+        else:
+            return self.phase
 
-        elif self.phase == "lift":
-            pass
-
-        elif self.phase == "place":
-            pass
-
-        elif self.phase == "home":
-            pass
-
-        elif self.phase == "done":
-            pass
-
+        close_enough = position_error_norm < pos_tol and rotation_error_norm < rot_tol
+        self.settled_count = self.settled_count + 1 if close_enough else 0
+        if self.settled_count >= settle_required:
+            self._dispatch(event)
         return self.phase
 
     def should_attach(self):
         return self.phase in ("attach", "lift") and self.attached
 
     def force_attach(self):
-        """
-        当近距离吸附阶段因视野过近临时丢失标签时，允许外部直接判定吸附成功。
-        """
-        self.phase = "lift"
-        self.attached = True
-        self.settled_count = 0
+        """仅在转移表允许的阶段执行仿真盲抓。"""
+        return self._dispatch("BLIND_ATTACH")
+
+    def on_tag_lost(self, lost_frames, blind_attach_frames, hold_frames):
+        """短暂丢标保留稳定计数，超时清零。返回本帧是否触发盲抓。"""
+        if lost_frames > hold_frames:
+            self.settled_count = 0
+        return lost_frames >= blind_attach_frames and self.force_attach()
 
     def start_lift(self, current_pos_world, current_rotation_world=None):
         current_pos_world = np.asarray(current_pos_world, dtype=np.float64)
@@ -207,8 +173,9 @@ class GraspStateMachine:
         return position_error, done
 
     def start_place(self, current_pos_world, place_target_pos_world=None):
+        if not self._dispatch("LIFT_DONE"):
+            return
         current_pos_world = np.asarray(current_pos_world, dtype=np.float64)
-        self.phase = "place"
         self.place_stage = 0
         self.place_start_pos_world = current_pos_world.copy()
         if place_target_pos_world is None:
@@ -219,26 +186,22 @@ class GraspStateMachine:
     def get_place_error_world(self, current_pos_world):
         current_pos_world = np.asarray(current_pos_world, dtype=np.float64)
 
+        # 仅查询误差不能触发 LIFT_DONE。未设置目标时沿用默认相对偏移。
         if self.place_target_pos_world is None:
-            self.start_place(current_pos_world)
-
-        position_error = self.place_target_pos_world - current_pos_world
+            position_error = self.place_offset_world.copy()
+        else:
+            position_error = self.place_target_pos_world - current_pos_world
         done = np.linalg.norm(position_error) < self.place_position_tol
         return position_error, done
 
     def start_home(self):
-        self.phase = "home"
-        self.attached = False
-        self.settled_count = 0
+        self._dispatch("RELEASE_DONE")
 
     def start_release(self):
-        self.phase = "release"
-        self.settled_count = 0
+        self._dispatch("PLACE_DONE")
 
     def mark_done(self):
-        self.phase = "done"
-        self.attached = False
-        self.settled_count = 0
+        self._dispatch("HOME_DONE")
 
     def draw_overlay(self, image):
         import cv2
