@@ -465,8 +465,9 @@ def main():
                 if not control_applied:
                     lost_tag_count += 1
 
-                    if grasp_state_machine.phase == "approach" and lost_tag_count >= BLIND_ATTACH_FRAMES:
-                        grasp_state_machine.force_attach()
+                    if grasp_state_machine.on_tag_lost(
+                        lost_tag_count, BLIND_ATTACH_FRAMES, LOST_TAG_HOLD_FRAMES
+                    ):
                         locked_approach_camera_rotation_world = None
                         current_site_pos, current_site_rotation = env.get_site_pose(SITE_NAME)
                         target_rotation_world = target_motion.quaternion_to_rotation_matrix(
@@ -546,7 +547,6 @@ def main():
                             last_q_dot = np.zeros(ARM_DOF_COUNT, dtype=np.float64)
                         last_e_p_cam[:] = 0.0
                         last_e_r_cam[:] = 0.0
-                        grasp_state_machine.settled_count = 0
 
                 desired_q_dot = np.array(
                     [

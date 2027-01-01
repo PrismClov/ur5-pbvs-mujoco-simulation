@@ -16,6 +16,16 @@
 - 标签丢失后的恢复逻辑
 - 运动目标跟踪（反馈 + 前馈）
 
+## 自动抓取状态机
+
+[主仿真](main_pbvs_mpc.py)、[OMPL 避障](main_pbvs_mpc_obstacle.py) 和 [MoveIt 仿真](main_pbvs_moveit.py) 共用 [grasp_state_machine.py](src/task/grasp_state_machine.py) 顶部的 `TRANSITIONS` 表。每一行写成 `(当前阶段, 事件): 下一阶段`。例如 `("place", "PLACE_DONE"): "release"` 表示放置到位后松爪。
+
+- 修改阶段顺序时，先查看 `TRANSITIONS`。`_dispatch()` 优先匹配当前阶段，再匹配通配符 `*`，没有对应规则时保持原阶段。
+- 修改静止和运动目标的容差、连续达标帧数时，查看 [pbvs_mpc_setup.py](src/task/pbvs_mpc_setup.py) 中的 `GraspStateMachine(...)`。
+- [config.py](src/config.py) 中的 `BLIND_ATTACH_FRAMES` 控制接近阶段的丢标盲抓，仅用于仿真。`RELEASE_HOLD_FRAMES` 控制松爪等待帧数，等待结束后解除绑定并归位。
+
+在 `ur5_ibvs_pbvs` 目录执行 `python -m unittest discover -s tests -p test_grasp_state_machine.py -v` 即可用 NumPy 离线检查转移逻辑。
+
 ## 当前演示入口
 
 当前主要可运行的演示脚本是：
